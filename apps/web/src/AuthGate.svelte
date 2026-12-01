@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { onMount, type Snippet } from "svelte";
+  import { onMount, setContext, tick, type Snippet } from "svelte";
   import { Button, List, ListInput } from "konsta/svelte";
+  import { forgetBrowserTimeline } from "./lib/cfl-livestore/browser";
   import AuthConsent from "./AuthConsent.svelte";
   import { auth } from "./auth-client.ts";
   import { initialPreferences } from "./lib/companion/client/preferences.ts";
@@ -8,6 +9,7 @@
   let authState = $state<
     "loading" | "host" | "setup" | "signed_out" | "signed_in" | "error"
   >("loading");
+  setContext("cfl-signed-in", () => authState === "signed_in");
   let recovery = $state(false);
   let code = $state("");
   let busy = $state(false);
@@ -66,11 +68,19 @@
   let statusRequest = 0;
   async function refresh() {
     const request = ++statusRequest;
+    let received = false;
     try {
       const response = await fetch("/api/auth/status", { cache: "no-store" });
       if (!mounted || request !== statusRequest) return;
+      if (response.status >= 500 && authState === "signed_in") return;
+      received = true;
       if (response.status === 404) {
         authState = knownPasskey ? "error" : "host";
+        return;
+      }
+      if (response.status === 401 || response.status === 403) {
+        authState = "signed_out";
+        forgetScopeAfterUnmount(request);
         return;
       }
       if (!response.ok) throw new Error("unavailable");
@@ -83,9 +93,16 @@
       if (mounted && request === statusRequest) {
         knownPasskey = true;
         authState = data.state;
+        if (authState === "signed_out" || authState === "setup") forgetScopeAfterUnmount(request);
       }
     } catch {
-      if (mounted && request === statusRequest) authState = "error";
+      if (mounted && request === statusRequest && (received || authState !== "signed_in")) authState = "error";
+    }
+  }
+  async function forgetScopeAfterUnmount(request: number) {
+    await tick();
+    if (mounted && request === statusRequest) {
+      try { forgetBrowserTimeline(); } catch { /* Browser storage can be unavailable. */ }
     }
   }
   async function post(path: string, body: unknown) {

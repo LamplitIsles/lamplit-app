@@ -2575,7 +2575,9 @@
                         : t("history.older")}</KonstaButton
                     >
                   {/if}
-                  {#if displayedProjection.items.length === 0}
+                  {#if !displayedProjection.items.length && displayedProjection.waitingForChatSync}
+                    <p class="companion-notice" role="status">{t("history.waitingForSync")}</p>
+                  {:else if displayedProjection.items.length === 0}
                     <div class="companion-recovery">
                       <div class="companion-mood-orb" aria-hidden="true"></div>
                       <h1>

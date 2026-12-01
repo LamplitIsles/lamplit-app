@@ -143,6 +143,7 @@
   "relationship.reconnectHint": "Your workspace is still here. Continue when the connection returns.",
   "session.failed": "Conversation unavailable",
   "session.reconnectHint": "Your messages are kept. Continue when the connection returns, or check the status in DSH.",
+  "history.waitingForSync": "Waiting for chat history to sync…",
   "history.older": "View earlier messages",
   "history.gapMore": "Load missing messages",
   "history.gapFailed": "Could not load the messages in between.",

@@ -25,6 +25,11 @@ import { StickerClient } from "./sticker-client.ts";
 import { streamFileUploads, type ChatFileDraft } from "./file-upload.ts";
 import { preparePhotoUploads } from "./photo-upload.ts";
 import type { CompanionImageDraft } from "./companion/client/image-drafts.ts";
+import type { TimelineSource } from "./cfl-livestore/source.ts";
+import {
+  storedChatMessage,
+  type LocalTimeline,
+} from "./cfl-livestore/timeline.ts";
 export type PendingSend = Submission & {
   previews?: readonly { id: string; name: string; previewUrl: string }[];
   logicalId?: string;
@@ -86,6 +91,8 @@ type GapState = ChatHistoryGap & {
 };
 export class ChatController {
   view?: ChatView;
+  localTimeline?: LocalTimeline;
+  localTimelineDurable = false;
   older: ChatMessage[] = [];
   pending: PendingSend[] = [];
   localPreviews: readonly LocalImagePreview[] = [];
@@ -153,6 +160,7 @@ export class ChatController {
     private changed: () => void,
     private storage: Pick<Storage, "getItem" | "setItem"> = localStorage,
     private liveView?: (view: ChatView) => void,
+    private timeline?: TimelineSource,
   ) {}
   relationship?: Relationship;
   relationshipHistory: RelationshipHistory = {
@@ -305,6 +313,24 @@ export class ChatController {
     }
   }
   start() {
+    this.timeline?.start(
+      (timeline, durable) => {
+        if (
+          this.closed ||
+          (this.view && timeline && timeline.sessionId !== this.view.sessionId)
+        )
+          return;
+        this.localTimeline = timeline;
+        this.localTimelineDurable = durable;
+        if (durable) this.retireObserved();
+        this.changed();
+      },
+      () => {
+        this.localTimeline = undefined;
+        this.localTimelineDurable = false;
+        this.changed();
+      },
+    );
     void this.connect();
   }
   recover(explicit = true) {
@@ -353,6 +379,9 @@ export class ChatController {
     return operations.size;
   }
   close() {
+    this.timeline?.stop();
+    this.localTimeline = undefined;
+    this.localTimelineDurable = false;
     this.closeStickers();
     this.releaseParkedAttachments();
     for (const preparation of this.attachmentPreparations.values())
@@ -565,6 +594,30 @@ export class ChatController {
   private observe(view: ChatView) {
     this.hydrate(view.sessionId);
     const previous = this.view;
+    if (this.timeline) {
+      this.view = view;
+      if (previous?.sessionId !== view.sessionId) {
+        if (this.localTimeline?.sessionId !== view.sessionId) {
+          this.localTimeline = undefined;
+          this.localTimelineDurable = false;
+        }
+        this.timeline.sessionChanged(view.sessionId);
+      }
+      this.liveView?.(view);
+      this.retireObserved();
+      if (
+        (previous?.activeTurnId && !view.activeTurnId) ||
+        (previous && previous.sessionId !== view.sessionId && this.client)
+      ) {
+        this.panelRevision++;
+        void this.refreshRelationship();
+      }
+      this.save();
+      this.changed();
+      if (this.pending.length && this.client)
+        void this.reconcile().catch(() => {});
+      return;
+    }
     const liveIds = new Set(view.messages.map((message) => message.id));
     const oldIds = new Set(previous?.messages.map((message) => message.id));
     const localPending = new Set(this.pending.map((item) => item.operationId));
@@ -669,7 +722,14 @@ export class ChatController {
   }
   private retireObserved() {
     const observed = new Map(
-      [...this.older, ...(this.view?.messages ?? [])]
+      (this.timeline
+        ? this.localTimelineDurable &&
+          this.localTimeline &&
+          this.localTimeline.sessionId === this.view?.sessionId
+          ? this.localTimeline.rows.map(storedChatMessage)
+          : []
+        : [...this.older, ...(this.view?.messages ?? [])]
+      )
         .filter((message) => message.role === "user")
         .map((message) => [message.operationId, message]),
     );
@@ -1432,6 +1492,10 @@ export class ChatController {
     this.changed();
   }
   async loadOlder() {
+    if (this.timeline) {
+      await this.timeline.loadOlder();
+      return;
+    }
     const client = this.client,
       sessionId = this.view?.sessionId,
       before = this.before,
@@ -1499,6 +1563,7 @@ export class ChatController {
   }
   /** Fill one page of a gap on demand. */
   async fillGap(id: number) {
+    if (this.timeline) return;
     const gap = this.gaps.find((item) => item.id === id);
     const client = this.client,
       session = this.view?.sessionId,

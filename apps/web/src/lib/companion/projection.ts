@@ -15,6 +15,8 @@ export interface TimelineText {
   text: string;
   /** UTF-16 ends of the reply segments published by the Chat host. */
   ends?: readonly number[];
+  /** This text already represents a single host-published range. */
+  publishedSegment?: true;
   pending?: boolean;
   /** Whether this submission was admitted while an earlier reply was active. */
   waitsForCurrentReply?: boolean;
@@ -24,6 +26,7 @@ export interface TimelineText {
 
 /** Present the host's segments without deriving new boundaries in the client. */
 export function replySegments(item: TimelineText, sessionId: string): TimelineText[] {
+  if (item.publishedSegment) return [item];
   let start = 0;
   return (item.ends ?? []).map((end, ordinal) => {
     const text = item.text.slice(start, end);
@@ -135,6 +138,7 @@ export interface CompanionProjection {
   /** Canonical grouped presentation projection for the Companion transcript. */
   messageUnits: readonly TimelineMessageUnit[];
   historyGaps?: readonly { id: number; afterId: string; beforeId: string; status: "pending" | "loading" | "error" | "unavailable" }[];
+  waitingForChatSync?: boolean;
   pendingCount: number;
   running: boolean;
   /** Final reply body is known complete while execution may still be running. */

@@ -7,10 +7,12 @@
     mediaUrl,
   } from "@lamplit/contracts";
   import { affinityStage } from "./lib/companion/domain.ts";
-  import { onMount } from "svelte";
+  import { getContext, onMount } from "svelte";
   import Companion from "./lib/companion/client/Companion.svelte";
   import { route } from "./router.ts";
   import { CompanionNotifications } from "./lib/companion/client/notifications.ts";
+  import { makeBrowserTimeline } from "./lib/cfl-livestore/browser";
+  import { LocalChatDisplay, type DisplayMessage } from "./lib/cfl-livestore/display";
   import { ChatController } from "./lib/chat-controller.ts";
   import type {
     CompanionProjection,
@@ -33,6 +35,7 @@
   let refreshBackgrounds = $state<() => Promise<boolean>>(async () => false);
   let profile = $state<ChatAppearance>();
   let controller: ChatController;
+  const usesLocalChat = getContext<() => boolean>("cfl-signed-in")?.() ?? false;
   const preferences = initialPreferences();
   let language = $state<CompanionLanguage>(preferences.language);
   let appearance = $state<CompanionAppearance>(preferences.appearance);
@@ -58,6 +61,8 @@
           view: controller.view,
           compactPending: controller.compactPending,
           older: controller.older,
+          timeline: controller.localTimeline,
+          durable: controller.localTimelineDurable,
           pending: controller.pending,
           localPreviews: controller.localPreviews,
           connected: controller.connected,
@@ -75,8 +80,15 @@
         }
       : undefined;
   });
+  const localChatDisplay = usesLocalChat ? new LocalChatDisplay() : undefined;
+  const messages = $derived.by((): DisplayMessage[] => {
+    if (localChatDisplay)
+      return localChatDisplay.messages(chatState?.timeline, chatState?.connected ? chatState.view : undefined);
+    const history = [...(chatState?.older ?? []), ...(chatState?.view?.messages ?? [])];
+    return [...new Map(history.map((m) => [m.id, m])).values()].map((m) => ({ ...m, rowKey: m.id }));
+  });
   const readiness = $derived(
-    chatState?.view ? "ready" : chatState?.error ? "error" : "loading",
+    (chatState?.view || chatState?.timeline?.rows.length || chatState?.durable) ? "ready" : chatState?.error ? "error" : "loading",
   );
   // Keep optimistic sends at their original point until the server supplies
   // their authoritative position. Keys survive a retry's new operation ID.
@@ -87,8 +99,6 @@
   }>();
   const projection = $derived.by((): CompanionProjection => {
     const view = chatState?.view;
-    const messages = [...(chatState?.older ?? []), ...(view?.messages ?? [])];
-    const unique = [...new Map(messages.map((m) => [m.id, m])).values()];
     const pending = chatState?.pending ?? [];
     const previews = chatState?.localPreviews ?? [];
     const active = new Set(pending.map((p) => p.logicalId ?? p.operationId));
@@ -97,14 +107,14 @@
     }
     // A live item alone does not confirm delivery; keep the local bubble until
     // its receipt establishes that the native host accepted it.
-    const visible = unique.filter((message) => !pending.some(
+    const visible = messages.filter((message) => !pending.some(
       (p) => p.operationId === message.operationId && p.state !== "sent",
     ));
     const units: TimelineMessageUnit[] = visible.map((m) => {
       const local = previews.filter((preview) =>
         preview.sessionId === view?.sessionId && preview.operationId === m.operationId,
       );
-      const unitId = local.length ? `local:${local[0]!.draftId}` : m.id;
+      const unitId = local.length ? `local:${local[0]!.draftId}` : m.rowKey;
       const mediaId = m.imageState ? `${m.id}:image:` : undefined;
       return {
         id: unitId,
@@ -177,12 +187,13 @@
           ...(m.text
             ? [
                 {
-                  id: local.length ? `${unitId}:text:` : m.id,
+                  id: local.length ? `${unitId}:text:` : m.rowKey,
                   messageKey: unitId,
                   kind: m.role === "notice" ? "notice" : "text",
                   side:
                     m.role === "user" && !m.source ? "outgoing" : "incoming",
                   text: m.text,
+                  ...(m.publishedSegment ? { publishedSegment: true } : {}),
                   ...(m.ends ? { ends: m.ends } : {}),
                 },
               ]
@@ -209,7 +220,7 @@
       kind: "message" | "pending";
       id: string;
       sourceId?: string;
-    }> = visible.map((m) => ({ kind: "message", id: m.id, sourceId: m.id }));
+    }> = visible.map((m) => ({ kind: "message", id: m.id, sourceId: m.rowKey }));
     const tails = new Map<string | null, string>();
     for (const p of pending)
       if (!visible.some((m) => m.operationId === p.operationId)) {
@@ -220,7 +231,7 @@
         if (!pendingAnchors.has(logicalId) && view)
           pendingAnchors.set(logicalId, {
             sessionId: view.sessionId,
-            after: unique.at(-1)?.id ?? null,
+            after: messages.at(-1)?.rowKey ?? null,
           });
         const unitId = p.previews?.length
           ? `local:${p.previews[0]!.id}`
@@ -284,14 +295,14 @@
               : []),
           ],
         };
-        const observed = unique.findIndex(
+        const observed = messages.findIndex(
           (m) => m.operationId === p.operationId,
         );
         let at = units.length;
         if (observed >= 0) {
-          for (const next of unique.slice(observed + 1)) {
+          for (const next of messages.slice(observed + 1)) {
             const index = positions.findIndex(
-              (position) => position.sourceId === next.id,
+              (position) => position.sourceId === next.rowKey,
             );
             if (index >= 0) {
               at = index;
@@ -310,7 +321,7 @@
             predecessor.operationId = previousPending.operationId;
           const previousMessage =
             predecessor &&
-            unique.find(
+            messages.find(
               (message) => message.operationId === predecessor.operationId,
             );
           const previousIndex = predecessor
@@ -318,7 +329,7 @@
                 (position) =>
                   (position.kind === "pending" &&
                     position.id === predecessor.logicalId) ||
-                  (previousMessage && position.sourceId === previousMessage.id),
+                  (previousMessage && position.sourceId === previousMessage.rowKey),
               )
             : -1;
           const tail = tails.get(after);
@@ -336,11 +347,11 @@
         positions.splice(at, 0, {
           kind: "pending",
           id: logicalId,
-          ...(observed >= 0 ? { sourceId: unique[observed]!.id } : {}),
+          ...(observed >= 0 ? { sourceId: messages[observed]!.rowKey } : {}),
         });
       }
-    const preview = chatState?.connected ? view?.streamingReply : undefined;
-    if (preview?.text && !unique.some((message) => message.id === preview.id)) {
+    const preview = !usesLocalChat && chatState?.connected ? view?.streamingReply : undefined;
+    if (preview?.text && !messages.some((message) => message.id === preview.id)) {
       const key = preview.id;
       const position = units.findIndex(
         (unit) => (unit.time ?? 0) > preview.createdAt,
@@ -366,6 +377,7 @@
     const compacting =
       !!chatState?.compactPending || view?.compaction?.status === "running";
     return {
+      waitingForChatSync: usesLocalChat && !(chatState?.timeline?.scopeConfirmed && chatState.durable && chatState.timeline.previewCovered),
       items: units.flatMap((u) => u.items),
       messageUnits: units,
       historyGaps: chatState?.historyGaps ?? [],
@@ -379,8 +391,8 @@
         : view?.activeTurnId || compacting
           ? "working"
           : "ready",
-      openState: view ? "open" : readiness === "error" ? "error" : "loading",
-      hasMore: !!chatState?.before,
+      openState: readiness === "ready" ? "open" : readiness === "error" ? "error" : "loading",
+      hasMore: usesLocalChat ? !!chatState?.durable && !!chatState.timeline?.hasOlder : !!chatState?.before,
       loadingOlder: !!chatState?.loadingOlder,
       historySyncFailed: !!chatState?.historySyncFailed,
       promptError: chatState?.error,
@@ -391,8 +403,7 @@
     const state = chatState;
     if (!state?.view) return;
     const retained = new Set([
-      ...state.older.map((message) => message.operationId),
-      ...state.view.messages.map((message) => message.operationId),
+      ...messages.map((message) => message.operationId),
       ...state.pending.map((item) => item.operationId),
     ]);
     for (const operationId of new Set(
@@ -416,9 +427,7 @@
           controller.pending.map((p) => p.logicalId ?? p.operationId),
         );
         const predecessor = controller.pending.at(-1);
-        const after =
-          [...controller.older, ...(controller.view?.messages ?? [])].at(-1)
-            ?.id ?? null;
+        const after = messages.at(-1)?.rowKey ?? null;
         const send = controller.send(
           text,
           retire,
@@ -520,6 +529,7 @@
       },
       localStorage,
       (view) => notifications.observe(view),
+      usesLocalChat ? makeBrowserTimeline() : undefined,
     );
     revision += 1;
     controller.setVisible(!document.hidden);
@@ -585,7 +595,7 @@
   fileLimits={chatState?.view?.capabilities.files || undefined}
   workspaceImages={chatState?.view?.capabilities.workspaceImages === true}
   onHistoryOpenChange={undefined}
-  sessionId={chatState?.view?.sessionId}
+  sessionId={chatState?.view?.sessionId ?? chatState?.timeline?.sessionId}
   identity={{
     companionName: profile?.companionName || chatState?.view?.name || "Lamplit",
     companionAvatar: profile?.companionAvatar,
