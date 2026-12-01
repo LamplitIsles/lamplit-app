@@ -356,13 +356,23 @@ expose multiple gaps between retained old and new sources. It reads one
 `older` page on demand when browsing or filling a gap. Reaching the end
 without the retained boundary or revisiting a cursor leaves an unavailable gap.
 Empty pages with a new continuation cursor can advance. A failed request can be
-retried. On `resyncRequired`, Web uses `start` to replace retained history
-once the snapshot can be joined to the current live window. A short snapshot
-inside the live window can supply a fresh continuation; subsequent pages
-deduplicate live messages. An empty snapshot with no continuation can reset
-retained history while the current live messages are all streaming. Other
-snapshots without a usable anchor keep the current history and gaps available
-for retry. Session and connection changes fence late results. A normal
+retried. On `resyncRequired`, Web joins a `start` snapshot to the current live
+window and replaces retained history, except when the earlier accepted pages
+and the snapshot prove the same `historyId`, the snapshot has a continuation,
+and each retained older message is either proved by those pages or was observed
+leaving a contiguous live window after that generation was known. No gap may
+remain. In that case it keeps those messages and joins subsequent pages at the
+snapshot boundary; observed evictions are not proof of finalized records. An
+unknown or different generation cannot be established by a shared message ID.
+When unproved cached messages separate a proved same-generation range from the
+live window, a snapshot that covers the separation joins them directly.
+Otherwise Web keeps the range and uses its existing gap mechanism to rejoin it
+before continuing toward older history.
+A short snapshot inside the live window can supply a fresh continuation;
+subsequent pages deduplicate live messages. An empty snapshot with no
+continuation can reset retained history while the current live messages are all
+streaming. Other snapshots without a usable anchor keep the current history and
+gaps available for retry. Session and connection changes fence late results. A normal
 continuous reconnect does not scan history.
 
 This relies on a provider's opaque `before` cursor yielding ordered, contiguous

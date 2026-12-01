@@ -82,6 +82,7 @@ export type ChatHistoryGap = {
 type GapState = ChatHistoryGap & {
   cursor: string | null;
   visited: ReadonlySet<string>;
+  resumeOlder?: boolean;
 };
 export class ChatController {
   view?: ChatView;
@@ -122,14 +123,19 @@ export class ChatController {
   private connectionGeneration = 0;
   private historyEpoch = 0;
   private historyLoadingToken?: symbol;
+  private historyRead = false;
+  private historyJoinAnchor?: string;
+  private historyId?: string;
   private gaps: GapState[] = [];
   private nextGapId = 0;
-  private historySources = new Set<string>();
+  private historySources = new Map<string, ChatMessage>();
+  private historyObserved = new Set<string>();
   private unconfirmedInputs = new Set<string>();
   /** `pending` may be triggered once when visible; `error` needs explicit retry. */
   get historyGaps(): readonly ChatHistoryGap[] {
     return this.gaps.map(
-      ({ cursor: _cursor, visited: _visited, ...gap }) => gap,
+      ({ cursor: _cursor, visited: _visited, resumeOlder: _resumeOlder, ...gap }) =>
+        gap,
     );
   }
   historySyncFailed = false;
@@ -359,6 +365,7 @@ export class ChatController {
     this.historyEpoch++;
     this.gaps = [];
     this.historySources.clear();
+    this.historyObserved.clear();
     this.unconfirmedInputs.clear();
     this.historyLoadingToken = undefined;
     this.loadingOlder = false;
@@ -422,8 +429,12 @@ export class ChatController {
     this.pending = [];
     this.older = [];
     this.before = null;
+    this.historyRead = false;
+    this.historyJoinAnchor = undefined;
+    this.historyId = undefined;
     this.gaps = [];
     this.historySources.clear();
+    this.historyObserved.clear();
     this.unconfirmedInputs.clear();
     this.historyEpoch++;
     this.historyLoadingToken = undefined;
@@ -608,6 +619,8 @@ export class ChatController {
     const evicted = (
       previous?.sessionId === view.sessionId ? previous.messages : []
     ).filter((message) => !liveIds.has(message.id));
+    if (this.historyId)
+      for (const message of evicted) this.historyObserved.add(message.id);
     this.older = [
       ...new Map(
         [...this.older, ...evicted].map((message) => [message.id, message]),
@@ -618,7 +631,15 @@ export class ChatController {
 
     if (!previous || previous.sessionId !== view.sessionId)
       this.before = view.before;
-    else if (!this.older.length) this.before = view.before;
+    else if (!this.historyRead && !this.loadingOlder) {
+      if (!this.older.length) this.before = view.before;
+      else if (!this.before && view.before && overlap && !this.gaps.length) {
+        // This cursor starts at the live window, which can be in the middle
+        // of messages retained as that window advanced.
+        this.before = view.before;
+        this.historyJoinAnchor = view.messages[0]?.id;
+      }
+    }
     this.retireObserved();
     if (
       (previous?.activeTurnId && !view.activeTurnId) ||
@@ -638,9 +659,10 @@ export class ChatController {
   retryHistory() {
     void this.loadOlder();
   }
-  private noteHistory(messages: ChatMessage[]) {
+  private noteHistory(messages: ChatMessage[], historyId: string) {
+    this.historyId = historyId;
     for (const message of messages) {
-      this.historySources.add(message.id);
+      this.historySources.set(message.id, message);
       if (message.operationId)
         this.unconfirmedInputs.delete(message.operationId);
     }
@@ -1291,6 +1313,7 @@ export class ChatController {
       return {
         messages: page.records.map(({ message }) => message),
         before: page.before,
+        historyId: page.historyId,
       };
     }
     if (page.kind !== "resyncRequired")
@@ -1325,14 +1348,83 @@ export class ChatController {
     const liveIds = new Set(live.map(({ id }) => id));
     if (older.some(({ id }) => liveIds.has(id)))
       throw new Error("History snapshot does not join the live window");
+    // Returned records prove the generation; later contiguous live evictions
+    // remain observations, not proof that those messages are finalized.
+    // A matching live ID alone says nothing about an older rewritten prefix.
+    const canRetain = (message: ChatMessage) => {
+      const source = this.historySources.get(message.id);
+      return (
+        (source !== undefined &&
+          JSON.stringify(source) === JSON.stringify(message)) ||
+        this.historyObserved.has(message.id)
+      );
+    };
+    let retainedStart = this.older.length;
+    while (retainedStart && canRetain(this.older[retainedStart - 1]!))
+      retainedStart--;
+    const preserve =
+      start.before !== null &&
+      this.historyId === start.historyId &&
+      !this.gaps.length &&
+      (this.older.length === 0 || retainedStart < this.older.length);
+    // A previously observed but unproved suffix can separate a proved range
+    // from the live window. Keep the range behind the existing gap mechanism.
+    let gapEnd = retainedStart;
+    while (gapEnd && !canRetain(this.older[gapEnd - 1]!)) gapEnd--;
+    let gapStart = gapEnd;
+    while (gapStart && canRetain(this.older[gapStart - 1]!)) gapStart--;
+    const gapCandidate =
+      start.before !== null &&
+      this.historyId === start.historyId &&
+      !this.gaps.length &&
+      gapEnd > gapStart &&
+      live.length > 0;
+    const snapshotStart = this.older.findIndex(
+      ({ id }) => id === messages[0]?.id,
+    );
+    // A contiguous snapshot reaching the first unproved message or the
+    // retained left boundary already covers the separation.
+    const covered =
+      gapCandidate &&
+      ((snapshotStart >= 0 && snapshotStart <= gapEnd) ||
+        messages.some(({ id }) => id === this.older[gapEnd - 1]!.id));
+    const rejoin = gapCandidate && !covered;
+    const snapshotIds = new Set(older.map(({ id }) => id));
+    const retained = preserve || gapCandidate
+      ? [
+          ...(gapCandidate ? this.older.slice(gapStart, gapEnd) : []),
+          ...(preserve ? this.older.slice(retainedStart) : []),
+        ].filter(({ id }) => !snapshotIds.has(id) && !liveIds.has(id))
+      : [];
     this.historyEpoch++;
     this.historyLoadingToken = undefined;
     this.loadingOlder = false;
-    this.gaps = [];
-    this.older = older;
-    this.before = start.before;
-    this.historySources.clear();
-    this.noteHistory(messages);
+    this.gaps = rejoin
+      ? [
+          {
+            id: ++this.nextGapId,
+            afterId: this.older[gapEnd - 1]!.id,
+            beforeId:
+              retained[this.older.slice(gapStart, gapEnd).length]?.id ??
+              older[0]?.id ??
+              live[0]!.id,
+            cursor: start.before,
+            visited: new Set([start.before!]),
+            status: "pending",
+            resumeOlder: true,
+          },
+        ]
+      : [];
+    this.older = [...retained, ...older];
+    this.before = rejoin ? null : start.before;
+    this.historyRead = true;
+    this.historyJoinAnchor =
+      (preserve || covered) && !rejoin ? messages[0]?.id : undefined;
+    if (!preserve && !gapCandidate) {
+      this.historySources.clear();
+      this.historyObserved.clear();
+    }
+    this.noteHistory(messages, start.historyId);
     this.retireObserved();
     this.save();
     this.historySyncFailed = false;
@@ -1357,18 +1449,39 @@ export class ChatController {
     try {
       const page = await this.readOlder(client, sessionId, before, current);
       if (!page || !current()) return;
+      if (this.historyId && this.historyId !== page.historyId)
+        throw new Error("History generation changed");
       const liveIds = new Set(this.view?.messages.map((message) => message.id));
-      this.older = [
-        ...new Map(
-          [...page.messages, ...this.older]
-            .filter((message) => !liveIds.has(message.id))
-            .map((message) => [message.id, message]),
-        ).values(),
-      ];
-      this.noteHistory(page.messages);
+      if (this.historyJoinAnchor) {
+        const anchor = this.older.findIndex(
+          ({ id }) => id === this.historyJoinAnchor,
+        );
+        if (anchor < 0 && !liveIds.has(this.historyJoinAnchor))
+          throw new Error("History boundary is no longer retained");
+        const at = anchor < 0 ? this.older.length : anchor;
+        const pageIds = new Set(page.messages.map(({ id }) => id));
+        const retained = (message: ChatMessage) =>
+          !pageIds.has(message.id) && !liveIds.has(message.id);
+        this.older = [
+          ...this.older.slice(0, at).filter(retained),
+          ...page.messages.filter(({ id }) => !liveIds.has(id)),
+          ...this.older.slice(at).filter(retained),
+        ];
+        this.historyJoinAnchor = page.messages[0]?.id ?? this.historyJoinAnchor;
+      } else {
+        this.older = [
+          ...new Map(
+            [...page.messages, ...this.older]
+              .filter((message) => !liveIds.has(message.id))
+              .map((message) => [message.id, message]),
+          ).values(),
+        ];
+      }
+      this.noteHistory(page.messages, page.historyId);
       this.retireObserved();
       this.save();
       this.before = page.before;
+      this.historyRead = true;
       this.historySyncFailed = false;
       if (this.error === "加载历史失败，请重试。") this.error = "";
     } catch {
@@ -1428,6 +1541,8 @@ export class ChatController {
     try {
       const page = await this.readOlder(client, session, cursor, current);
       if (!page || !current()) return;
+      if (this.historyId && this.historyId !== page.historyId)
+        throw new Error("History generation changed");
       const anchor = this.older.findIndex((item) => item.id === gap.afterId);
       if (anchor < 0) {
         update({ status: "error" });
@@ -1436,6 +1551,14 @@ export class ChatController {
       const boundary = page.messages.findIndex(
         (item) => item.id === gap.afterId,
       );
+      let preceding: ChatMessage[] = [];
+      if (boundary >= 0 && gap.resumeOlder) {
+        const retainedIds = new Set(this.older.map(({ id }) => id));
+        const firstRetained = page.messages.findIndex(({ id }) =>
+          retainedIds.has(id),
+        );
+        preceding = page.messages.slice(0, firstRetained);
+      }
       const known = new Map(
         [...this.older, ...(this.view?.messages ?? [])].map((item, index) => [
           item.id,
@@ -1469,13 +1592,19 @@ export class ChatController {
         return;
       }
       this.older = [
+        ...preceding,
         ...this.older.slice(0, anchor + 1),
         ...fresh,
         ...this.older.slice(anchor + 1),
       ];
-      this.noteHistory(page.messages);
-      if (boundary >= 0) this.gaps = this.gaps.filter((item) => item.id !== id);
-      else
+      this.noteHistory(page.messages, page.historyId);
+      if (boundary >= 0) {
+        this.gaps = this.gaps.filter((item) => item.id !== id);
+        if (gap.resumeOlder) {
+          this.before = page.before;
+          this.historyJoinAnchor = page.messages[0]?.id;
+        }
+      } else
         this.gaps = this.gaps.map((item) =>
           item.id === id
             ? {

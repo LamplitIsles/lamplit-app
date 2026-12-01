@@ -573,6 +573,7 @@ async function gapHarness(startLimit = 31) {
   const fixture = fixtureBackend();
   let session = "A",
     records = Array.from({ length: 65 }, (_, i) => message(i));
+  let historyId = "fixture-history";
   let streaming: ChatMessage | undefined;
   let behavior:
     | "normal"
@@ -621,7 +622,7 @@ async function gapHarness(startLimit = 31) {
           records.length > startLimit ? records.at(-startLimit)!.id : null,
         );
         await pauseRead();
-        return { ...page, kind: "start", head: "fixture-head" };
+        return { ...page, kind: "start", historyId, head: "fixture-head" };
       }
       if (input.kind !== "older")
         throw new Error("Fixture requires an older read");
@@ -651,7 +652,7 @@ async function gapHarness(startLimit = 31) {
         start ? records[start]!.id : null,
       );
       await pauseRead();
-      return result;
+      return { ...result, historyId };
     },
   };
   const h = await controllerHarness(backend);
@@ -695,6 +696,12 @@ async function gapHarness(startLimit = 31) {
     submissions: () => submissions,
     behavior(value: typeof behavior) {
       behavior = value;
+    },
+    rewritePrefix() {
+      historyId = "rewritten-history";
+      records = records.flatMap((item) =>
+        item.id === "A-6" ? [] : item.id === "A-10" ? [message(1000)] : [item],
+      );
     },
     hold() {
       hold = { entered: gate(), release: gate() };
@@ -1018,12 +1025,103 @@ test("an expired cursor recovers from a start page narrower than the live window
     await f.c.loadOlder();
     expect(f.c.historySyncFailed).toBe(false);
     expect(f.c.before).toBe("A-64");
+    expect(f.c.older.map(({ id }) => id)).toEqual(
+      Array.from({ length: 30 }, (_, i) => `A-${i + 5}`),
+    );
     for (let page = 0; page < 3; page++) await f.c.loadOlder();
     expect(f.c.before).toBeNull();
     expect(
       [...f.c.older, ...f.c.view!.messages].map(({ id }) => id),
     ).toEqual(Array.from({ length: 65 }, (_, i) => `A-${i}`));
   } finally {
+    f.h.close();
+  }
+});
+
+test("a new history generation with the same live tail discards rewritten old records", async () => {
+  const f = await gapHarness(1);
+  try {
+    await f.c.loadOlder();
+    expect(f.c.older.some(({ id }) => id === "A-6")).toBe(true);
+    f.rewritePrefix();
+    f.behavior("resync");
+    await f.c.loadOlder();
+    expect(f.c.historySyncFailed).toBe(false);
+    expect(f.c.older).toEqual([]);
+    for (let page = 0; page < 4 && f.c.before; page++) await f.c.loadOlder();
+    expect(f.c.before).toBeNull();
+    const ids = [...f.c.older, ...f.c.view!.messages].map(({ id }) => id);
+    const expected = Array.from({ length: 65 }, (_, i) => `A-${i}`)
+      .filter((id) => id !== "A-6")
+      .map((id) => id === "A-10" ? "A-1000" : id);
+    expect(ids).toEqual(expected);
+  } finally {
+    f.h.close();
+  }
+});
+
+test("an unobserved old generation cannot be inferred from a matching tail", async () => {
+  for (const rewritten of [false, true]) {
+    const f = await gapHarness(1);
+    try {
+      await f.reconnect(20);
+      expect(f.c.older).toHaveLength(20);
+      expect(f.calls).toEqual([]);
+      if (rewritten) f.rewritePrefix();
+      f.behavior("resync");
+      await f.c.loadOlder();
+      expect(f.c.older).toEqual([]);
+      expect(f.c.before).toBe("A-84");
+    } finally {
+      f.h.close();
+    }
+  }
+});
+
+test("a changed generation on an older page cannot be mixed into retained history", async () => {
+  const f = await gapHarness(1);
+  try {
+    await f.c.loadOlder();
+    const retained = f.c.older.map(({ id }) => id);
+    f.rewritePrefix();
+    await f.c.loadOlder();
+    expect(f.c.historySyncFailed).toBe(true);
+    expect(f.c.before).toBe("A-5");
+    expect(f.c.older.map(({ id }) => id)).toEqual(retained);
+  } finally {
+    f.h.close();
+  }
+});
+
+test("a live window advancing during a same-generation reset keeps the read range and observed eviction", async () => {
+  const f = await gapHarness(1);
+  let reset: ReturnType<typeof f.hold> | undefined;
+  try {
+    await f.c.loadOlder();
+    f.append(1);
+    await f.h.publish();
+    await eventually(() => f.c.view?.messages.at(-1)?.id === "A-65");
+    reset = f.hold();
+    f.behavior("resync");
+    const pending = f.c.loadOlder();
+    await reset.entered.promise;
+    f.append(1);
+    await f.h.publish();
+    await eventually(() => f.c.view?.messages.at(-1)?.id === "A-66");
+    reset.release.release();
+    await pending;
+    expect(f.c.historySyncFailed).toBe(false);
+    expect(f.c.older.map(({ id }) => id)).toEqual(
+      Array.from({ length: 32 }, (_, i) => `A-${i + 5}`),
+    );
+    expect(f.c.before).toBe("A-65");
+    for (let page = 0; page < 4 && f.c.before; page++) await f.c.loadOlder();
+    expect(f.c.before).toBeNull();
+    expect([...f.c.older, ...f.c.view!.messages].map(({ id }) => id)).toEqual(
+      Array.from({ length: 67 }, (_, i) => `A-${i}`),
+    );
+  } finally {
+    reset?.release.release();
     f.h.close();
   }
 });
@@ -1102,7 +1200,9 @@ test("a reset snapshot ahead of the live window waits for a safe retry", async (
     f.behavior("resync");
     f.c.retryHistory();
     await eventually(() => !f.c.historySyncFailed);
-    expect(f.c.older.map(({ id }) => id)).toEqual(["A-44"]);
+    expect(f.c.older.map(({ id }) => id)).toEqual(
+      Array.from({ length: 40 }, (_, i) => `A-${i + 5}`),
+    );
     expect(f.c.before).toBe("A-44");
   } finally {
     f.h.close();
@@ -2119,3 +2219,273 @@ test("a definite pushed failure permits retry before the old submit response arr
     h.close();
   }
 });
+
+test("late history boundary joins multiple pages through automatically retained messages", async () => {
+  const message = (i: number): ChatMessage => ({
+    id: `late-${i}`,
+    role: "user",
+    text: `${i}`,
+    createdAt: i,
+    operationId: null,
+    turnId: null,
+  });
+  let records = Array.from({ length: 100 }, (_, i) => message(i));
+  let ready = false;
+  const fixture = fixtureBackend();
+  const calls: string[] = [];
+  const entered = gate(),
+    release = gate();
+  const backend: ChatBackend = {
+    ...fixture.backend,
+    async read() {
+      const messages = records.slice(-30);
+      return {
+        ...(await fixture.backend.read()),
+        messages,
+        before: ready ? messages[0]!.id : null,
+      };
+    },
+    async historySync(input) {
+      if (input.kind !== "older") throw new Error("unexpected history request");
+      calls.push(input.before);
+      const end = records.findIndex(({ id }) => id === input.before);
+      const start = Math.max(0, end - 30);
+      const result = olderResult(
+        input.sessionId,
+        records.slice(start, end),
+        start ? records[start]!.id : null,
+      );
+      if (calls.length === 1) {
+        entered.release();
+        await release.promise;
+      }
+      return result;
+    },
+  };
+  const h = await controllerHarness(backend);
+  try {
+    const c = await h.create();
+    for (let i = 100; i < 170; i++) {
+      records.push(message(i));
+      await h.publish();
+      await eventually(() => c.view?.messages.at(-1)?.id === `late-${i}`);
+    }
+    expect(c.before).toBeNull();
+    ready = true;
+    await h.publish();
+    await eventually(() => c.view?.before === "late-140");
+    expect(c.before).toBe("late-140");
+    expect(calls).toEqual([]);
+    const first = c.loadOlder();
+    await entered.promise;
+    records.push(message(170));
+    await h.publish();
+    await eventually(() => c.view?.messages.at(-1)?.id === "late-170");
+    release.release();
+    await first;
+    expect(c.before).toBe("late-110");
+    expect([...c.older, ...c.view!.messages].map(({ id }) => id)).toEqual(
+      records.slice(70).map(({ id }) => id),
+    );
+    for (let page = 0; page < 5 && c.before; page++) await c.loadOlder();
+    expect(c.before).toBeNull();
+    expect(calls).toEqual([
+      "late-140",
+      "late-110",
+      "late-80",
+      "late-50",
+      "late-20",
+    ]);
+    expect([...c.older, ...c.view!.messages].map(({ id }) => id)).toEqual(
+      records.map(({ id }) => id),
+    );
+    await h.publish();
+    await eventually(() => c.view?.before === "late-141");
+    expect(c.before).toBeNull();
+  } finally {
+    release.release();
+    h.close();
+  }
+});
+
+test("a same-generation reset retains the proven suffix after an unproved cached prefix", async () => {
+  const message = (i: number): ChatMessage => ({
+    id: `suffix-${i}`,
+    role: "user",
+    text: `${i}`,
+    createdAt: i,
+    operationId: null,
+    turnId: null,
+  });
+  const fixture = fixtureBackend();
+  let records = Array.from({ length: 60 }, (_, i) => message(i));
+  let ready = false,
+    expire = false;
+  const backend: ChatBackend = {
+    ...fixture.backend,
+    async read() {
+      const messages = records.slice(-30);
+      return {
+        ...(await fixture.backend.read()),
+        messages,
+        before: ready ? messages[0]!.id : null,
+      };
+    },
+    async historySync(input) {
+      if (input.kind === "start") {
+        const page = olderResult(
+          input.sessionId,
+          records.slice(-1),
+          records.at(-1)!.id,
+        );
+        return { ...page, kind: "start", head: "fixture-head" };
+      }
+      if (input.kind !== "older") throw new Error("unexpected history request");
+      if (expire) {
+        expire = false;
+        return { kind: "resyncRequired", sessionId: input.sessionId };
+      }
+      const end = records.findIndex(({ id }) => id === input.before);
+      const start = Math.max(0, end - 30);
+      return olderResult(
+        input.sessionId,
+        records.slice(start, end),
+        start ? records[start]!.id : null,
+      );
+    },
+  };
+  const h = await controllerHarness(backend);
+  try {
+    const c = await h.create();
+    for (let i = 60; i < 100; i++) {
+      records.push(message(i));
+      await h.publish();
+      await eventually(() => c.view?.messages.at(-1)?.id === `suffix-${i}`);
+    }
+    ready = true;
+    await h.publish();
+    await eventually(() => c.before === "suffix-70");
+    await c.loadOlder();
+    expect(c.older.map(({ id }) => id)).toEqual(
+      records.slice(30, 70).map(({ id }) => id),
+    );
+    expire = true;
+    await c.loadOlder();
+    expect(c.older.map(({ id }) => id)).toEqual(
+      records.slice(40, 70).map(({ id }) => id),
+    );
+    for (let page = 0; page < 5 && c.before; page++) await c.loadOlder();
+    expect(c.before).toBeNull();
+    expect([...c.older, ...c.view!.messages].map(({ id }) => id)).toEqual(
+      records.map(({ id }) => id),
+    );
+  } finally {
+    h.close();
+  }
+});
+
+for (const [snapshotStart, revised] of [
+  ...[67, 37, 36, 35, 34, 30, 29].map((start) => [start, false] as const),
+  [35, true] as const,
+])
+  test(`reused IDs and gap rejoin with snapshot starting at ${snapshotStart}, revised=${revised}`, async () => {
+    const message = (i: number): ChatMessage => ({
+      id: `shared-${i}`,
+      role: "user",
+      text: `${i}`,
+      createdAt: i,
+      operationId: null,
+      turnId: null,
+    });
+    const fixture = fixtureBackend();
+    let sessionId = "A",
+      records = Array.from({ length: 65 }, (_, i) => message(i));
+    let expire = false,
+      shortFirstB = true;
+    const cursors: string[] = [];
+    const backend: ChatBackend = {
+      ...fixture.backend,
+      async read() {
+        const messages = records.slice(-30);
+        return {
+          ...(await fixture.backend.read()),
+          sessionId,
+          messages,
+          before: messages[0]!.id,
+        };
+      },
+      async historySync(input) {
+        if (input.kind === "start") {
+          return {
+            ...olderResult(
+              input.sessionId,
+              records.slice(snapshotStart),
+              records[snapshotStart]!.id,
+            ),
+            kind: "start",
+            head: "head",
+          };
+        }
+        if (input.kind !== "older")
+          throw new Error("unexpected history request");
+        cursors.push(input.before);
+        if (expire) {
+          expire = false;
+          return { kind: "resyncRequired", sessionId: input.sessionId };
+        }
+        const end = records.findIndex(({ id }) => id === input.before);
+        const limit = sessionId === "B" && shortFirstB ? 5 : 30;
+        if (sessionId === "B") shortFirstB = false;
+        const start = Math.max(0, end - limit);
+        return olderResult(
+          input.sessionId,
+          records.slice(start, end),
+          start ? records[start]!.id : null,
+        );
+      },
+    };
+    const h = await controllerHarness(backend);
+    try {
+      const c = await h.create();
+      await c.loadOlder();
+      records.push(message(65));
+      await h.publish();
+      await eventually(() => c.view?.messages.at(-1)?.id === "shared-65");
+      sessionId = "B";
+      records = Array.from({ length: 65 }, (_, i) => message(i));
+      await h.publish();
+      await eventually(() => c.view?.sessionId === "B");
+      records.push(message(65));
+      await h.publish();
+      await eventually(() => c.view?.messages.at(-1)?.id === "shared-65");
+      await c.loadOlder();
+      expect(c.older.at(-1)?.id).toBe("shared-35");
+      records.push(message(66), message(67));
+      await h.publish();
+      await eventually(() => c.view?.messages.at(-1)?.id === "shared-67");
+      if (revised) records[35] = { ...message(35), id: "shared-revised" };
+      expire = true;
+      await c.loadOlder();
+      expect(c.older.map(({ id }) => id)).toEqual(
+        records
+          .slice(Math.min(30, snapshotStart), 38)
+          .filter((item) => item.id !== "shared-35" || snapshotStart <= 35)
+          .map(({ id }) => id),
+      );
+      const needsGap = snapshotStart > 35 || revised;
+      expect(c.historyGaps).toHaveLength(needsGap ? 1 : 0);
+      if (!needsGap) expect(c.before).toBe(records[snapshotStart]!.id);
+      const cursorCount = cursors.length;
+      for (let page = 0; page < 4 && c.historyGaps.length; page++)
+        await c.fillGap(c.historyGaps[0]!.id);
+      expect(c.historyGaps).toEqual([]);
+      for (let page = 0; page < 4 && c.before; page++) await c.loadOlder();
+      expect(cursors[cursorCount]).toBe(records[snapshotStart]!.id);
+      expect(c.before).toBeNull();
+      expect([...c.older, ...c.view!.messages].map(({ id }) => id)).toEqual(
+        records.map(({ id }) => id),
+      );
+    } finally {
+      h.close();
+    }
+  });
