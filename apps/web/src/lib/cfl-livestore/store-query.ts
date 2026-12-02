@@ -16,6 +16,9 @@ const rowSchema = Schema.Struct({
   renderJson: Schema.String,
 });
 
+const columns =
+  "id, sessionId, messageId, orderKey, segmentIndex, createdAt, turnId, operationId, role, displayText AS text, renderJson";
+
 export function timelineStore(
   store: Store<typeof chatSchema>,
   scope: SyncScope,
@@ -23,8 +26,7 @@ export function timelineStore(
   return {
     watch(limit: number, update: (rows: readonly SyncRow[]) => void) {
       const query = queryDb({
-        query:
-          "SELECT * FROM chat_rows WHERE sessionId = ? ORDER BY orderKey DESC, segmentIndex DESC LIMIT ?",
+        query: `SELECT ${columns} FROM chat_rows WHERE sessionId = ? ORDER BY orderKey DESC, segmentIndex DESC LIMIT ?`,
         bindValues: [scope.sessionId, limit + 1],
         schema: Schema.Array(rowSchema),
         queriedTables: new Set(["chat_rows"]),
@@ -40,7 +42,7 @@ export function timelineStore(
     contains(rows: readonly SyncRow[]) {
       if (!rows.length) return true;
       const found = store.query<SyncRow[]>({
-        query: `SELECT * FROM chat_rows WHERE sessionId = ? AND id IN (${rows.map(() => "?").join(",")})`,
+        query: `SELECT ${columns} FROM chat_rows WHERE sessionId = ? AND id IN (${rows.map(() => "?").join(",")})`,
         bindValues: [scope.sessionId, ...rows.map((row) => row.id)],
       });
       const byId = new Map(found.map((row) => [row.id, row]));
