@@ -448,3 +448,263 @@ test("a newly discovered session clears visible rows while Chord is still on the
   assert.equal(clears, 1);
   source.stop();
 });
+
+test("operation confirmations require the current session, scope and subscription revision", async () => {
+  let generation = "old";
+  let covered = false;
+  const callbacks: Array<(ids: readonly string[]) => void> = [];
+  const confirmed: string[] = [];
+  const source = new TimelineSource({
+    async load() {
+      return null;
+    },
+    async save() {},
+    async clear() {},
+    async recent() {
+      return { ...scope("s", generation), rows: [row(1)], truncated: false };
+    },
+    async open() {
+      return {
+        watch(_, update) {
+          update([row(1)]);
+          return () => {};
+        },
+        watchOperations(_, callback) {
+          callbacks.push(callback);
+          return () => {};
+        },
+        contains() {
+          return covered;
+        },
+        async close() {},
+      };
+    },
+  });
+  source.start(
+    () => {},
+    () => {},
+    (sessionId, ids) => confirmed.push(`${sessionId}:${ids.join()}`),
+  );
+  source.setPending("s", ["a"]);
+  await tick();
+  await tick();
+  assert.equal(callbacks.length, 0); // preview has no durable coverage and no owner
+  covered = true;
+  source.sessionChanged("s");
+  await tick();
+  await tick();
+  assert.equal(callbacks.length, 1);
+  callbacks[0](["a"]);
+  assert.deepEqual(confirmed, ["s:a"]);
+  source.setPending("s", ["b"]);
+  callbacks[0](["a"]); // invalidated before the queued unsubscribe
+  await tick();
+  assert.equal(callbacks.length, 2);
+  generation = "new";
+  await source.refresh();
+  await tick();
+  await tick();
+  assert.equal(callbacks.length, 3);
+  callbacks[1](["b"]);
+  callbacks[2](["b"]);
+  assert.deepEqual(confirmed, ["s:a", "s:b"]);
+  source.sessionChanged("other");
+  callbacks[2](["b"]);
+  source.stop();
+  callbacks[2](["b"]);
+  assert.deepEqual(confirmed, ["s:a", "s:b"]);
+});
+
+test("one pending subscription survives window emissions and catches a late row", async () => {
+  let publish!: (rows: readonly SyncRow[]) => void;
+  let notify!: (ids: readonly string[]) => void;
+  let subscriptions = 0,
+    unsubscriptions = 0;
+  const confirmed: string[] = [];
+  const source = new TimelineSource({
+    async load() {
+      return null;
+    },
+    async save() {},
+    async clear() {},
+    async recent() {
+      return { ...scope(), rows: [], truncated: false };
+    },
+    async open() {
+      return {
+        watch(_, cb) {
+          publish = cb;
+          cb([row(1)]);
+          return () => {};
+        },
+        watchOperations(_, cb) {
+          subscriptions++;
+          notify = cb;
+          return () => {
+            unsubscriptions++;
+          };
+        },
+        contains() {
+          return true;
+        },
+        async close() {},
+      };
+    },
+  });
+  source.start(
+    () => {},
+    () => {},
+    (_, ids) => confirmed.push(...ids),
+  );
+  try {
+    source.sessionChanged("s");
+    source.setPending("s", ["unresolved"]);
+    await tick();
+    await tick();
+    assert.equal(subscriptions, 1);
+    for (let n = 2; n < 5; n++) {
+      publish([row(n)]);
+      await tick();
+    }
+    await source.loadOlder();
+    await tick();
+    assert.equal(subscriptions, 1);
+    assert.equal(unsubscriptions, 0);
+    notify(["unresolved"]);
+    assert.deepEqual(confirmed, ["unresolved"]);
+  } finally {
+    source.stop();
+  }
+  assert.equal(unsubscriptions, 1);
+});
+
+test("a saved offline scope attaches pending watch only after current discovery", async () => {
+  let online = false,
+    subscriptions = 0;
+  const states: boolean[] = [];
+  const source = new TimelineSource({
+    async load() {
+      return { ...scope(), ready: true };
+    },
+    async save() {},
+    async clear() {},
+    async recent() {
+      if (!online) throw Error("offline");
+      return { ...scope(), rows: [], truncated: false };
+    },
+    async open() {
+      return {
+        watch(_, cb) {
+          cb([row(1)]);
+          return () => {};
+        },
+        watchOperations() {
+          subscriptions++;
+          return () => {};
+        },
+        contains() {
+          return true;
+        },
+        async close() {},
+      };
+    },
+  });
+  source.start(
+    (_, durable) => states.push(durable),
+    () => {},
+  );
+  try {
+    source.sessionChanged("s");
+    source.setPending("s", ["pending"]);
+    await tick();
+    await tick();
+    assert.equal(states.at(-1), true);
+    assert.equal(subscriptions, 0);
+    online = true;
+    await source.refresh();
+    await tick();
+    assert.equal(subscriptions, 1);
+  } finally {
+    source.stop();
+  }
+});
+
+test("a synchronous confirmation can request a discovery retry without watcher churn", async () => {
+  let attempts = 0,
+    unsubscribed = 0,
+    generation = "g";
+  let emitPage!: (rows: readonly SyncRow[]) => void;
+  const source = new TimelineSource({
+    async load() {
+      return null;
+    },
+    async save() {},
+    async clear() {},
+    async recent() {
+      return { ...scope("s", generation), rows: [], truncated: false };
+    },
+    async open() {
+      return {
+        watch(_, cb) {
+          emitPage = cb;
+          cb([row(1)]);
+          return () => {};
+        },
+        watchOperations(_, cb) {
+          attempts++;
+          cb(["operation"]);
+          return () => {
+            unsubscribed++;
+          };
+        },
+        contains() {
+          return true;
+        },
+        async close() {},
+      };
+    },
+  });
+  source.start(
+    () => {},
+    () => {},
+    (sessionId) => {
+      if (attempts === 1) source.retryPending(sessionId);
+    },
+  );
+  try {
+    source.sessionChanged("s");
+    source.setPending("s", ["operation"]);
+    await tick();
+    await tick();
+    assert.equal(attempts, 1);
+    emitPage([row(2)]);
+    await tick();
+    assert.equal(attempts, 1);
+    await source.refresh();
+    await tick();
+    assert.equal(attempts, 2);
+    assert.equal(unsubscribed, 1);
+    await source.refresh();
+    await tick();
+    assert.equal(attempts, 2);
+    source.retryPending("s");
+    source.setPending("s", ["different"]);
+    await tick();
+    assert.equal(attempts, 3);
+    await source.refresh();
+    await tick();
+    assert.equal(attempts, 3);
+    source.retryPending("s");
+    generation = "next";
+    await source.refresh();
+    await tick();
+    await tick();
+    assert.equal(attempts, 4);
+    await source.refresh();
+    await tick();
+    assert.equal(attempts, 4);
+  } finally {
+    source.stop();
+  }
+  assert.equal(unsubscribed, 4);
+});

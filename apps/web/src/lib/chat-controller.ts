@@ -26,10 +26,7 @@ import { streamFileUploads, type ChatFileDraft } from "./file-upload.ts";
 import { preparePhotoUploads } from "./photo-upload.ts";
 import type { CompanionImageDraft } from "./companion/client/image-drafts.ts";
 import type { TimelineSource } from "./cfl-livestore/source.ts";
-import {
-  storedChatMessage,
-  type LocalTimeline,
-} from "./cfl-livestore/timeline.ts";
+import type { LocalTimeline } from "./cfl-livestore/timeline.ts";
 export type PendingSend = Submission & {
   previews?: readonly { id: string; name: string; previewUrl: string }[];
   logicalId?: string;
@@ -42,6 +39,14 @@ export type PendingSend = Submission & {
   retryAfter?: number;
   createdAt: number;
   state: "sending" | "sent" | "failed";
+};
+type OwnSendEvidence = {
+  sessionGeneration: number;
+  attemptGeneration: number;
+  scope: { generation: string; storeId: string } | null;
+  snapshot?: string;
+  dispatched: boolean;
+  acceptedAttempt?: number;
 };
 // Files and previews remain page-owned; reserve a bounded number of operations
 // across sessions rather than silently evicting retryable input.
@@ -156,6 +161,7 @@ export class ChatController {
   private originals = new Map<string, readonly CompanionImageDraft[]>();
   private retirements = new Map<string, () => void>();
   private inFlight = new Set<string>();
+  private ownSends = new Map<string, OwnSendEvidence>();
   constructor(
     private changed: () => void,
     private storage: Pick<Storage, "getItem" | "setItem"> = localStorage,
@@ -197,6 +203,7 @@ export class ChatController {
         pending.dispatched === false
       ) {
         interrupted = true;
+        this.ownSends.delete(pending.operationId);
         this.generations.set(
           pending.operationId,
           (this.generations.get(pending.operationId) ?? 0) + 1,
@@ -315,6 +322,31 @@ export class ChatController {
   start() {
     this.timeline?.start(
       (timeline, durable) => {
+        // Bind sends that began before discovery; never carry a bound send
+        // across a lost or changed replica scope.
+        for (const [id, evidence] of this.ownSends) {
+          if (
+            evidence.sessionGeneration !== this.sessionGeneration ||
+            (timeline && timeline.sessionId !== this.view?.sessionId)
+          ) {
+            this.ownSends.delete(id);
+          } else if (evidence.scope) {
+            if (
+              !timeline?.scopeConfirmed ||
+              timeline.scope?.generation !== evidence.scope.generation ||
+              timeline.scope?.storeId !== evidence.scope.storeId
+            )
+              this.ownSends.delete(id);
+          } else if (timeline && !timeline.scope) {
+            this.ownSends.delete(id);
+          } else if (
+            timeline?.scopeConfirmed &&
+            timeline.scope &&
+            timeline.sessionId === this.view?.sessionId
+          ) {
+            evidence.scope = timeline.scope;
+          }
+        }
         if (
           this.closed ||
           (this.view && timeline && timeline.sessionId !== this.view.sessionId)
@@ -322,13 +354,19 @@ export class ChatController {
           return;
         this.localTimeline = timeline;
         this.localTimelineDurable = durable;
-        if (durable) this.retireObserved();
+        this.syncPendingWatch();
         this.changed();
       },
       () => {
+        this.ownSends.clear();
         this.localTimeline = undefined;
         this.localTimelineDurable = false;
         this.changed();
+      },
+      (sessionId, ids) => {
+        const result = this.retireConfirmed(sessionId, ids);
+        if (result === "retry") this.timeline?.retryPending(sessionId);
+        if (result !== "unchanged") this.changed();
       },
     );
     void this.connect();
@@ -379,6 +417,7 @@ export class ChatController {
     return operations.size;
   }
   close() {
+    this.ownSends.clear();
     this.timeline?.stop();
     this.localTimeline = undefined;
     this.localTimelineDurable = false;
@@ -412,17 +451,73 @@ export class ChatController {
     this.client?.close();
     this.socket?.close();
   }
+  private ownSendCurrent(evidence: OwnSendEvidence) {
+    const timeline = this.localTimeline;
+    return (
+      this.sessionGeneration === evidence.sessionGeneration &&
+      !!timeline?.scopeConfirmed &&
+      timeline.sessionId === this.view?.sessionId &&
+      !!evidence.scope &&
+      timeline.scope?.generation === evidence.scope.generation &&
+      timeline.scope?.storeId === evidence.scope.storeId
+    );
+  }
+  private beginOwnSend(id: string, generation: number, carry = false) {
+    const timeline = this.localTimeline;
+    const previous = this.ownSends.get(id);
+    if (!this.timeline || !this.view?.sessionId) {
+      this.ownSends.delete(id);
+      return;
+    }
+    const scope =
+      timeline?.scopeConfirmed && timeline.sessionId === this.view.sessionId
+        ? timeline.scope
+        : null;
+    const sameScope =
+      previous &&
+      this.sessionGeneration === previous.sessionGeneration &&
+      ((!scope && !previous.scope) ||
+        (scope && previous.scope && this.ownSendCurrent(previous)));
+    this.ownSends.set(id, {
+      sessionGeneration: this.sessionGeneration,
+      attemptGeneration: generation,
+      scope,
+      snapshot: carry && sameScope ? previous.snapshot : undefined,
+      dispatched: false,
+    });
+  }
+  private markOwnDispatched(id: string, generation: number) {
+    const evidence = this.ownSends.get(id);
+    if (
+      evidence &&
+      evidence.attemptGeneration === generation &&
+      evidence.sessionGeneration === this.sessionGeneration &&
+      (!evidence.scope || this.ownSendCurrent(evidence))
+    )
+      evidence.dispatched = true;
+  }
   private save() {
+    this.syncPendingWatch();
     try {
-      this.storage.setItem(
-        this.storageKey,
-        JSON.stringify(
-          this.pending.slice(-20).map(({ previews: _previews, ...input }) => ({
-            ...input,
-            deliveryVersion: 2,
-          })),
-        ),
-      );
+      const entries = this.pending
+        .slice(-20)
+        .map(({ previews: _previews, ...input }) => ({
+          ...input,
+          deliveryVersion: 2,
+        }));
+      this.storage.setItem(this.storageKey, JSON.stringify(entries));
+      // Only successful writes of locally initiated attempts are evidence.
+      for (const entry of entries) {
+        const evidence = this.ownSends.get(entry.operationId);
+        if (
+          evidence &&
+          evidence.attemptGeneration ===
+            this.generations.get(entry.operationId) &&
+          evidence.sessionGeneration === this.sessionGeneration &&
+          (!evidence.scope || this.ownSendCurrent(evidence))
+        )
+          evidence.snapshot = JSON.stringify(entry);
+      }
     } catch {
       this.error = "无法保存发送状态，请保持此页面打开。";
     }
@@ -431,6 +526,7 @@ export class ChatController {
     const key = `lamplit.pending:${sessionId}`;
     if (this.storageKey === key) return;
     this.sessionGeneration++;
+    this.ownSends.clear();
     this.closeStickers();
     // Only pre-dispatch inputs are locally retryable. Stale uploads remain
     // fenced by sessionGeneration; parking their originals never resends them.
@@ -604,7 +700,6 @@ export class ChatController {
         this.timeline.sessionChanged(view.sessionId);
       }
       this.liveView?.(view);
-      this.retireObserved();
       if (
         (previous?.activeTurnId && !view.activeTurnId) ||
         (previous && previous.sessionId !== view.sessionId && this.client)
@@ -612,7 +707,7 @@ export class ChatController {
         this.panelRevision++;
         void this.refreshRelationship();
       }
-      this.save();
+      this.syncPendingWatch();
       this.changed();
       if (this.pending.length && this.client)
         void this.reconcile().catch(() => {});
@@ -720,16 +815,152 @@ export class ChatController {
         this.unconfirmedInputs.delete(message.operationId);
     }
   }
-  private retireObserved() {
-    const observed = new Map(
-      (this.timeline
-        ? this.localTimelineDurable &&
-          this.localTimeline &&
-          this.localTimeline.sessionId === this.view?.sessionId
-          ? this.localTimeline.rows.map(storedChatMessage)
-          : []
-        : [...this.older, ...(this.view?.messages ?? [])]
+  private canRetire(pending: PendingSend) {
+    return (
+      pending.state !== "failed" &&
+      pending.dispatched !== false &&
+      pending.retryAfter === undefined &&
+      !this.inFlight.has(pending.operationId)
+    );
+  }
+  private syncPendingWatch() {
+    this.timeline?.setPending(
+      this.view?.sessionId ?? null,
+      this.pending.filter((p) => this.canRetire(p)).map((p) => p.operationId),
+    );
+  }
+  private retireConfirmed(sessionId: string, ids: readonly string[]) {
+    if (
+      this.closed ||
+      this.view?.sessionId !== sessionId ||
+      this.storageKey !== `lamplit.pending:${sessionId}` ||
+      !this.localTimelineDurable ||
+      !this.localTimeline?.scopeConfirmed ||
+      this.localTimeline.sessionId !== sessionId
+    )
+      return "unchanged";
+    let raw: unknown;
+    try {
+      raw = JSON.parse(this.storage.getItem(this.storageKey) ?? "[]");
+      if (!Array.isArray(raw)) throw new Error("Invalid pending state");
+    } catch {
+      this.error = "无法读取上次发送状态，请先检查聊天记录。";
+      return "retry";
+    }
+    // Read the current journal so another tab's new or newer entries survive.
+    const journal = raw as Array<Record<string, unknown>>;
+    const observed = new Set(ids);
+    const identity = (value: Record<string, unknown> | PendingSend) =>
+      JSON.stringify({
+        operationId: value.operationId,
+        logicalId: value.logicalId ?? value.operationId,
+        text: value.text,
+        createdAt: value.createdAt,
+        images: value.images,
+        files: value.files,
+        stickerInput: value.stickerInput,
+        localImageCount: value.localImageCount,
+        localFileCount: value.localFileCount,
+        fileDrafts: value.fileDrafts,
+      });
+    const matches = (item: Record<string, unknown>, pending: PendingSend) => {
+      const evidence = this.ownSends.get(pending.operationId);
+      if (
+        evidence?.snapshot &&
+        evidence.dispatched &&
+        pending.state === "sent" &&
+        evidence.acceptedAttempt !== undefined &&
+        evidence.acceptedAttempt === pending.attempt &&
+        evidence.attemptGeneration ===
+          this.generations.get(pending.operationId) &&
+        this.ownSendCurrent(evidence) &&
+        evidence.snapshot === JSON.stringify(item)
       )
+        return true;
+      const state =
+        item.dispatched === false
+          ? "failed"
+          : item.deliveryVersion === 2 &&
+              (item.state === "sent" || item.state === "failed")
+            ? item.state
+            : "sending";
+      const exact =
+        state === pending.state &&
+        (item.attempt ?? undefined) === pending.attempt &&
+        (item.retryAfter ?? undefined) === pending.retryAfter;
+      // A receipt may update memory even when saving it failed. Only accept a
+      // matching earlier dispatched record with no evidence of a newer retry.
+      const beforeReceipt =
+        item.deliveryVersion === 2 &&
+        item.state === "sending" &&
+        item.dispatched === true &&
+        item.retryAfter === undefined &&
+        pending.retryAfter === undefined &&
+        pending.state === "sent" &&
+        Number.isSafeInteger(pending.attempt) &&
+        pending.attempt! > 0 &&
+        (item.attempt === undefined ||
+          (Number.isSafeInteger(item.attempt) &&
+            (item.attempt as number) > 0 &&
+            (item.attempt as number) <= pending.attempt!));
+      return (
+        item.dispatched !== false &&
+        (exact || beforeReceipt) &&
+        identity(item) === identity(pending)
+      );
+    };
+    const removed = this.pending.filter(
+      (p) =>
+        observed.has(p.operationId) &&
+        this.canRetire(p) &&
+        !journal.some(
+          (item) => item?.operationId === p.operationId && !matches(item, p),
+        ),
+    );
+    if (!removed.length) return "unchanged";
+    const byId = new Map(removed.map((p) => [p.operationId, p]));
+    const remaining = journal.filter((item) => {
+      const prior =
+        item && typeof item.operationId === "string"
+          ? byId.get(item.operationId)
+          : undefined;
+      return !prior || !matches(item, prior);
+    });
+    try {
+      if (remaining.length !== journal.length)
+        this.storage.setItem(this.storageKey, JSON.stringify(remaining));
+    } catch {
+      this.error = "无法保存发送状态，请保持此页面打开。";
+      return "retry";
+    }
+    this.pending = this.pending.filter((p) => !byId.has(p.operationId));
+    for (const pending of removed) {
+      this.ownSends.delete(pending.operationId);
+      if (
+        !this.localPreviews.some(
+          (preview) =>
+            preview.sessionId === sessionId &&
+            preview.operationId === pending.operationId,
+        )
+      ) {
+        this.retirements.get(pending.operationId)?.();
+        this.retirements.delete(pending.operationId);
+      }
+      this.originals.delete(pending.operationId);
+      this.fileOriginals.delete(pending.operationId);
+    }
+    if (
+      this.error === "无法读取上次发送状态，请先检查聊天记录。" ||
+      this.error === "无法保存发送状态，请保持此页面打开。"
+    )
+      this.error = "";
+    this.syncPendingWatch();
+    return "retired";
+  }
+  private retireObserved() {
+    if (this.timeline) return;
+    const observed = new Map(
+      [...this.older, ...(this.view?.messages ?? [])]
         .filter((message) => message.role === "user")
         .map((message) => [message.operationId, message]),
     );
@@ -865,6 +1096,7 @@ export class ChatController {
     const sessionGeneration = this.sessionGeneration;
     const generation = (this.generations.get(id) ?? 0) + 1;
     this.generations.set(id, generation);
+    this.beginOwnSend(id, generation, true);
     this.inFlight.add(id);
     this.pending = this.pending.map((p) =>
       p === input ? { ...p, state: "sending", dispatched: true, ...(p.attempt ? { retryAfter: p.attempt } : {}) } : p,
@@ -873,6 +1105,7 @@ export class ChatController {
     this.save();
     this.changed();
     try {
+      this.markOwnDispatched(id, generation);
       const receipt = await client.submit(this.submission(input));
       if (
         this.sessionGeneration === sessionGeneration &&
@@ -889,6 +1122,7 @@ export class ChatController {
         (this.generations.get(id) ?? 0) === generation
       ) {
         this.inFlight.delete(id);
+        this.syncPendingWatch();
         if (!this.closed) this.changed();
         if (this.client) void this.reconcile().catch(() => {});
       }
@@ -909,6 +1143,7 @@ export class ChatController {
   }
   private removePending(input: PendingSend) {
     const id = input.operationId;
+    this.ownSends.delete(id);
     this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
     this.pending = this.pending.filter((p) => p !== input);
     this.retirements.get(id)?.();
@@ -1045,6 +1280,17 @@ export class ChatController {
     if (!pending || pending.state === "sent") return;
     if ((pending.attempt && receipt.attempt < pending.attempt) ||
         (pending.retryAfter && receipt.attempt <= pending.retryAfter)) return;
+    const evidence = this.ownSends.get(receipt.operationId);
+    if (
+      evidence &&
+      evidence.dispatched &&
+      evidence.attemptGeneration ===
+        this.generations.get(receipt.operationId) &&
+      evidence.sessionGeneration === this.sessionGeneration &&
+      (!evidence.scope || this.ownSendCurrent(evidence))
+    )
+      evidence.acceptedAttempt =
+        receipt.state === "submitted" ? receipt.attempt : undefined;
     // A definitive result settles this attempt even if its original RPC reply
     // is delayed; a retry gets a new local generation before dispatch.
     this.inFlight.delete(receipt.operationId);
@@ -1150,7 +1396,10 @@ export class ChatController {
       ? crypto.randomUUID()
       : previous?.operationId ?? crypto.randomUUID();
     const sendGeneration = (this.generations.get(operationId) ?? 0) + 1;
+    if (previous && previous.operationId !== operationId)
+      this.ownSends.delete(previous.operationId);
     this.generations.set(operationId, sendGeneration);
+    this.beginOwnSend(operationId, sendGeneration);
     const stickerGeneration = this.stickerGeneration;
     const sessionGeneration = this.sessionGeneration;
     const current = () =>
@@ -1309,10 +1558,13 @@ export class ChatController {
       this.changed();
       submitted = true;
       this.attachmentPreparations.delete(operationId);
+      this.markOwnDispatched(operationId, sendGeneration);
       const receipt = await client.submit(input);
       if (sameSession()) this.applyReceipt(receipt);
     } catch (error) {
       if (!submitted) {
+        if (this.ownSends.get(operationId)?.attemptGeneration === sendGeneration)
+          this.ownSends.delete(operationId);
         if (sameSession()) {
           this.pending = this.pending.map((p) =>
             p.operationId === operationId
@@ -1334,6 +1586,7 @@ export class ChatController {
         this.attachmentPreparations.delete(operationId);
       if ((this.generations.get(operationId) ?? 0) === sendGeneration) {
         this.inFlight.delete(operationId);
+        this.syncPendingWatch();
         if (!this.closed) this.changed();
       }
       if (

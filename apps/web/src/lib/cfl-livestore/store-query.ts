@@ -39,6 +39,36 @@ export function timelineStore(
         }
       });
     },
+    watchOperations(
+      operations: readonly string[],
+      confirmed: (ids: readonly string[]) => void,
+    ) {
+      if (!operations.length) return () => {};
+      const keys = operations.map((id) =>
+        JSON.stringify([scope.sessionId, id, -1]),
+      );
+      const expected = new Set(operations);
+      const query = queryDb({
+        query: `SELECT id, operationId FROM chat_rows WHERE id IN (${keys.map(() => "?").join(",")}) AND sessionId = ? AND segmentIndex = -1 AND role = 'user' AND messageId = operationId`,
+        bindValues: [...keys, scope.sessionId],
+        schema: Schema.Array(
+          Schema.Struct({ id: Schema.String, operationId: Schema.String }),
+        ),
+        queriedTables: new Set(["chat_rows"]),
+      });
+      return store.subscribe(query, (rows) =>
+        confirmed(
+          rows
+            .filter(
+              (row) =>
+                expected.has(row.operationId) &&
+                row.id ===
+                  JSON.stringify([scope.sessionId, row.operationId, -1]),
+            )
+            .map((row) => row.operationId),
+        ),
+      );
+    },
     contains(rows: readonly SyncRow[]) {
       if (!rows.length) return true;
       const found = store.query<SyncRow[]>({

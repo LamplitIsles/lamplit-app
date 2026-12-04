@@ -4,6 +4,10 @@ import type { Recent, SyncRow, SyncScope } from "./recent";
 export type SavedScope = SyncScope & { ready: boolean };
 export interface TimelineStore {
   watch(limit: number, update: (rows: readonly SyncRow[]) => void): () => void;
+  watchOperations?(
+    operations: readonly string[],
+    confirmed: (ids: readonly string[]) => void,
+  ): () => void;
   contains(rows: readonly SyncRow[]): boolean;
   close(): Promise<void>;
 }
@@ -36,6 +40,15 @@ export class TimelineSource {
   private store: TimelineStore | null = null;
   private unsubscribe: (() => void) | null = null;
   private preview: Recent | null = null;
+  private unsubscribeOperations: (() => void) | null = null;
+  private watchedPendingRevision: number | null = null;
+  private pendingSession: string | null = null;
+  private pendingOperations: string[] = [];
+  private pendingRevision = 0;
+  private pendingQueued = false;
+  private pendingRetry = false;
+  private onConfirmed: (sessionId: string, ids: readonly string[]) => void =
+    () => {};
   private limit = PAGE;
   private abort = new AbortController();
   private refreshAbort: AbortController | null = null;
@@ -54,12 +67,14 @@ export class TimelineSource {
   start(
     emit: (timeline: LocalTimeline | undefined, durable: boolean) => void,
     onDenied: () => void,
+    onConfirmed: (sessionId: string, ids: readonly string[]) => void = () => {},
   ) {
     this.stop();
     this.running = true;
     this.abort = new AbortController();
     this.emit = emit;
     this.onDenied = onDenied;
+    this.onConfirmed = onConfirmed;
     void this.refresh().catch(() => {});
   }
   private loadScope() {
@@ -94,6 +109,10 @@ export class TimelineSource {
     }).catch(() => {});
   }
   private closeStore() {
+    this.unsubscribeOperations?.();
+    this.unsubscribeOperations = null;
+    this.watchedPendingRevision = null;
+    this.pendingRetry = false;
     this.unsubscribe?.();
     this.unsubscribe = null;
     const old = this.store;
@@ -159,6 +178,7 @@ export class TimelineSource {
       this.store = store;
       try {
         this.watch(revision);
+        this.queuePendingWatch();
       } catch (error) {
         this.store = null;
         await store.close();
@@ -192,6 +212,7 @@ export class TimelineSource {
         this.preview = null;
         this.scope = { ...scope, ready: true };
         this.persist(this.scope, revision);
+        this.queuePendingWatch();
       }
       const page = rows.slice(0, limit).reverse();
       this.emit(
@@ -205,6 +226,78 @@ export class TimelineSource {
         },
         true,
       );
+    });
+  }
+  setPending(sessionId: string | null, ids: readonly string[]) {
+    const operations = [...new Set(ids)].sort();
+    if (
+      this.pendingSession === sessionId &&
+      operations.length === this.pendingOperations.length &&
+      operations.every((id, i) => id === this.pendingOperations[i])
+    )
+      return;
+    this.pendingSession = sessionId;
+    this.pendingOperations = operations;
+    this.pendingRetry = false;
+    ++this.pendingRevision;
+    this.queuePendingWatch();
+  }
+  retryPending(sessionId: string) {
+    if (
+      this.running &&
+      this.session === sessionId &&
+      this.pendingSession === sessionId
+    )
+      this.pendingRetry = true;
+  }
+  private queuePendingWatch() {
+    if (this.pendingQueued) return;
+    this.pendingQueued = true;
+    queueMicrotask(() => {
+      this.pendingQueued = false;
+      const store = this.store,
+        scope = this.scope,
+        revision = this.revision,
+        pendingRevision = this.pendingRevision;
+      const eligible =
+        this.running &&
+        store?.watchOperations &&
+        scope &&
+        this.scopeConfirmed &&
+        !this.preview &&
+        this.session === scope.sessionId &&
+        this.pendingSession === scope.sessionId &&
+        this.pendingOperations.length;
+      if (
+        eligible &&
+        this.unsubscribeOperations &&
+        this.watchedPendingRevision === pendingRevision
+      )
+        return;
+      this.unsubscribeOperations?.();
+      this.unsubscribeOperations = null;
+      this.watchedPendingRevision = null;
+      if (!eligible || !store?.watchOperations || !scope) return;
+      try {
+        this.unsubscribeOperations = store.watchOperations(
+          this.pendingOperations,
+          (ids) => {
+            if (
+              this.running &&
+              revision === this.revision &&
+              pendingRevision === this.pendingRevision &&
+              store === this.store &&
+              this.scopeConfirmed &&
+              this.session === scope.sessionId &&
+              ids.length
+            )
+              this.onConfirmed(scope.sessionId, ids);
+          },
+        );
+        this.watchedPendingRevision = pendingRevision;
+      } catch {
+        // The timeline reader remains usable; a later scope discovery retries.
+      }
     });
   }
   refresh(): Promise<void> {
@@ -278,6 +371,11 @@ export class TimelineSource {
         this.scopeConfirmed = true;
         if (this.store) this.watch(this.revision);
       }
+      if (this.pendingRetry) {
+        this.pendingRetry = false;
+        this.watchedPendingRevision = null;
+      }
+      this.queuePendingWatch();
       this.schedule(15000);
     } catch (error) {
       if (!this.running || abort.signal.aborted || request !== this.request)
@@ -302,6 +400,7 @@ export class TimelineSource {
   sessionChanged(sessionId: string) {
     if (!this.running) return;
     this.session = sessionId;
+    this.queuePendingWatch();
     void this.queue(async () => {
       if (!this.running || this.session !== sessionId) return;
       const saved = await this.d.load();
@@ -377,5 +476,8 @@ export class TimelineSource {
     this.preview = null;
     this.scopeConfirmed = false;
     this.session = null;
+    this.pendingSession = null;
+    this.pendingOperations = [];
+    ++this.pendingRevision;
   }
 }
